@@ -18,10 +18,13 @@ const SERVER_PASS = process.env.OPENCODE_SERVER_PASSWORD || "nibras-internal-pas
 const AUTH_HEADER = "Basic " + Buffer.from("opencode:" + SERVER_PASS).toString("base64");
 const OFFSET_FILE = path.join(DIR, "bridge-offset.txt");
 const SESSIONS_FILE = path.join(DIR, "bridge-sessions.json");
+const MODELS_FILE = path.join(DIR, "bridge-models.json");
 
 const log = (m) => console.log(JSON.stringify({ t: new Date().toISOString(), m }));
 const loadSessions = () => { try { return JSON.parse(fs.readFileSync(SESSIONS_FILE, "utf8")); } catch { return {}; } };
 const saveSessions = (s) => fs.writeFileSync(SESSIONS_FILE, JSON.stringify(s, null, 2));
+const loadModels = () => { try { return JSON.parse(fs.readFileSync(MODELS_FILE, "utf8")); } catch { return {}; } };
+const saveModels = (m) => fs.writeFileSync(MODELS_FILE, JSON.stringify(m, null, 2));
 const loadOffset = () => { try { return parseInt(fs.readFileSync(OFFSET_FILE, "utf8").trim(), 10) || 0; } catch { return 0; } };
 const saveOffset = (o) => fs.writeFileSync(OFFSET_FILE, String(o));
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -60,8 +63,10 @@ async function oc(method, apiPath, data, timeoutMs) {
 async function getSession(userId) {
   const sessions = loadSessions();
   if (sessions[userId]) return sessions[userId];
+  const chosen = loadModels()[userId];
+  const model = chosen ? { providerID: chosen.providerID, id: chosen.id } : MODEL;
   const s = await oc("post", "/api/session", {
-    agent: "nibras", location: { directory: PROJECT_DIR }, model: MODEL, title: "tg-" + userId,
+    agent: "nibras", location: { directory: PROJECT_DIR }, model, title: "tg-" + userId,
   });
   sessions[userId] = s.data.id;
   saveSessions(sessions);
@@ -95,7 +100,7 @@ async function askNibras(sessionId, text, chatId) {
       if (errs.length) {
         const e = errs[errs.length - 1].error || {};
         log("model error: " + JSON.stringify(e).slice(0, 300));
-        if (e.status === 429 && attempt < 3) { quota = true; break; }
+        if (e.status === 429 && attempt < 2) { quota = true; break; }
         return "multiple"; // إشارة للجسر ليرد برسالة تعثر عامة
       }
       const stops = fresh.filter((m) => m.type === "assistant" && m.finish === "stop" && m.content && m.content.some((c) => c.type === "text" && c.text && c.text.trim()));
@@ -106,7 +111,7 @@ async function askNibras(sessionId, text, chatId) {
         else { stable = 0; lastId = newestId; }
       }
     }
-    if (quota) { log("quota 429 — retry " + attempt + "/3 after 60s"); await delay(60000); continue; }
+    if (quota) { log("quota 429 — retry " + attempt + "/2 after 20s"); await delay(20000); continue; }
     return best || "multiple";
   }
   return "multiple";
@@ -131,6 +136,60 @@ async function sendLong(chatId, text) {
   }
 }
 
+async function fetchModels() {
+  const res = await oc("get", "/api/model", undefined, 30000);
+  return (res.data || []).filter((m) => m && m.modelID && m.enabled !== false);
+}
+
+function matchModels(models, query) {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return models;
+  const exact = models.filter((m) => m.modelID.toLowerCase() === q || (m.providerID + "/" + m.modelID).toLowerCase() === q);
+  if (exact.length) return exact;
+  return models.filter((m) => (m.modelID + " " + (m.name || "") + " " + m.providerID).toLowerCase().includes(q));
+}
+
+function currentModel(uid) {
+  const chosen = loadModels()[uid];
+  return chosen ? chosen.providerID + "/" + chosen.id : MODEL.providerID + "/" + MODEL.id;
+}
+
+async function handleModels(uid, chatId, query) {
+  const models = await fetchModels();
+  const list = matchModels(models, query).slice(0, 30);
+  if (!list.length) { await tg("sendMessage", { chat_id: chatId, text: "لا يوجد نموذج يطابق: " + (query || "?") }); return; }
+  const cur = currentModel(uid);
+  const body = list.map((m) => (m.providerID + "/" + m.modelID === cur ? "[✓] " : "- ") + m.providerID + "/" + m.modelID + " — " + (m.name || "")).join("\n");
+  await sendLong(chatId, "النماذج المتاحة:\n" + body + "\n\nللتبديل: /model <اسم النموذج>");
+}
+
+async function handleModel(uid, chatId, arg) {
+  const models = await fetchModels();
+  if (!arg) {
+    await tg("sendMessage", { chat_id: chatId, text: "النموذج الحالي: " + currentModel(uid) + "\n/models — القائمة\n/model <اسم> — تبديل\n/model reset — الافتراضي" });
+    return;
+  }
+  if (arg === "reset" || arg === "default") {
+    const chosen = loadModels(); delete chosen[uid]; saveModels(chosen);
+    const sessions = loadSessions(); delete sessions[uid]; saveSessions(sessions);
+    await tg("sendMessage", { chat_id: chatId, text: "عاد النموذج الافتراضي: " + MODEL.providerID + "/" + MODEL.id + ". أرسل رسالتك." });
+    return;
+  }
+  const matches = matchModels(models, arg);
+  if (!matches.length) { await tg("sendMessage", { chat_id: chatId, text: "لا يوجد نموذج يطابق: " + arg + "\nاعرض القائمة: /models" }); return; }
+  if (matches.length > 1) {
+    const body = matches.slice(0, 15).map((m) => "- " + m.providerID + "/" + m.modelID + " — " + (m.name || "")).join("\n");
+    await tg("sendMessage", { chat_id: chatId, text: "عدة نماذج تطابق: " + arg + "\n" + body + "\nأرسل الاسم الكامل: /model <provider/model>" });
+    return;
+  }
+  const m = matches[0];
+  const chosen = loadModels();
+  chosen[uid] = { providerID: m.providerID, id: m.modelID, name: m.name || m.modelID };
+  saveModels(chosen);
+  const sessions = loadSessions(); delete sessions[uid]; saveSessions(sessions);
+  await tg("sendMessage", { chat_id: chatId, text: "تم التبديل إلى: " + m.providerID + "/" + m.modelID + "\nأرسل رسالتك الآن." });
+}
+
 async function handleUpdate(u) {
   const msg = u.message;
   if (!msg || !msg.text) return;
@@ -139,6 +198,8 @@ async function handleUpdate(u) {
   if (!ALLOWED.includes(uid)) { log("ignored stranger " + uid); return; }
   const chatId = msg.chat.id;
   try {
+    if (msg.text === "/models" || msg.text.startsWith("/models ")) { await handleModels(uid, chatId, msg.text.slice(7).trim()); return; }
+    if (msg.text === "/model" || msg.text.startsWith("/model ")) { await handleModel(uid, chatId, msg.text.slice(6).trim()); return; }
     if (msg.text === "/new") {
       const sessions = loadSessions(); delete sessions[uid]; saveSessions(sessions);
       await tg("sendMessage", { chat_id: chatId, text: "بدأت جلسة جديدة — ذاكرتك الدائمة محفوظة." });
@@ -146,7 +207,7 @@ async function handleUpdate(u) {
     }
     const sessionId = await getSession(uid);
     let reply = await askNibras(sessionId, msg.text, chatId);
-    if (reply === "multiple") reply = "النموذج متعثر الآن — جرّب بعد دقيقة.";
+    if (reply === "multiple") reply = "النموذج متعثر الآن — جرّب بعد دقيقة، أو غيّر النموذج: /models ثم /model <اسم>.";
     await sendLong(chatId, reply);
   } catch (e) {
     log("error: " + e.message);
