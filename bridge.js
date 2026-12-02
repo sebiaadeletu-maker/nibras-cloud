@@ -100,7 +100,7 @@ async function askNibras(sessionId, text, chatId) {
       }
       const stops = fresh.filter((m) => m.type === "assistant" && m.finish === "stop" && m.content && m.content.some((c) => c.type === "text" && c.text && c.text.trim()));
       if (stops.length) {
-        best = stops[stops.length - 1].content.filter((c) => c.type === "text" && c.text).map((c) => c.text).join("\n").trim().slice(0, 3900);
+        best = stops[stops.length - 1].content.filter((c) => c.type === "text" && c.text).map((c) => c.text).join("\n").trim().slice(0, 20000);
         const newestId = msgs[msgs.length - 1].id;
         if (newestId === lastId) { stable++; if (stable >= 2 && best) return best; }
         else { stable = 0; lastId = newestId; }
@@ -110,6 +110,25 @@ async function askNibras(sessionId, text, chatId) {
     return best || "multiple";
   }
   return "multiple";
+}
+
+function splitMessage(text, max = 3800) {
+  const parts = [];
+  let rest = text;
+  while (rest.length > max) {
+    let cut = rest.lastIndexOf("\n", max);
+    if (cut < Math.floor(max / 2)) cut = max;
+    parts.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^\n+/, "");
+  }
+  if (rest.trim()) parts.push(rest);
+  return parts;
+}
+
+async function sendLong(chatId, text) {
+  for (const part of splitMessage(text)) {
+    await tg("sendMessage", { chat_id: chatId, text: part });
+  }
 }
 
 async function handleUpdate(u) {
@@ -128,7 +147,7 @@ async function handleUpdate(u) {
     const sessionId = await getSession(uid);
     let reply = await askNibras(sessionId, msg.text, chatId);
     if (reply === "multiple") reply = "النموذج متعثر الآن — جرّب بعد دقيقة.";
-    await tg("sendMessage", { chat_id: chatId, text: reply });
+    await sendLong(chatId, reply);
   } catch (e) {
     log("error: " + e.message);
     await tg("sendMessage", { chat_id: chatId, text: "حدث خطأ غير متوقع أثناء معالجة رسالتك." }).catch(() => {});
