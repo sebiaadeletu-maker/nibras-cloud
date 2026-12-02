@@ -25,6 +25,16 @@ function parseWindows(spec) {
   return out;
 }
 
+function isValidTimeZone(tz) {
+  if (typeof tz !== "string" || !tz.trim()) return false;
+  try {
+    new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(new Date());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function localClock(now, tz) {
   const fmt = new Intl.DateTimeFormat("en-CA", {
     timeZone: tz,
@@ -120,11 +130,19 @@ function loadState(file) {
 }
 
 function saveState(file, state) {
-  fs.writeFileSync(file, JSON.stringify(state, null, 2));
+  const tmp = file + ".tmp";
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw e;
+  }
 }
 
 module.exports = {
   parseWindows,
+  isValidTimeZone,
   localClock,
   windowOffset,
   shouldCheck,

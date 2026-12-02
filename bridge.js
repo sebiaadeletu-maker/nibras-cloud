@@ -22,8 +22,8 @@ const MODELS_FILE = path.join(DIR, "bridge-models.json");
 
 const SELF_FILE = path.join(DIR, "bridge-self.json");
 const SELF_ENABLED = process.env.SELF_TRIGGER === "1";
-const SELF_TZ = process.env.SELF_TZ || "Africa/Cairo";
-const SELF_WINDOWS = process.env.SELF_WINDOWS || "07:00-10:00,13:00-15:00,19:00-21:00";
+let SELF_TZ = process.env.SELF_TZ || "Africa/Cairo";
+let SELF_WINDOWS = process.env.SELF_WINDOWS || "07:00-10:00,13:00-15:00,19:00-21:00";
 const SELF_MAX_PER_DAY = Math.max(1, parseInt(process.env.SELF_MAX_PER_DAY || "1", 10) || 1);
 const SELF_MIN_GAP_MIN = Math.max(0, parseInt(process.env.SELF_MIN_GAP_MIN || "180", 10) || 180);
 const SELF_CHAT_ID = process.env.SELF_CHAT_ID || ALLOWED[0] || "";
@@ -33,6 +33,14 @@ let selfState = selfTrigger.loadState(SELF_FILE);
 let selfBusy = false;
 
 const log = (m) => console.log(JSON.stringify({ t: new Date().toISOString(), m }));
+if (!selfTrigger.isValidTimeZone(SELF_TZ)) {
+  log("invalid SELF_TZ " + SELF_TZ + " — using Africa/Cairo");
+  SELF_TZ = "Africa/Cairo";
+}
+if (!selfTrigger.parseWindows(SELF_WINDOWS).length) {
+  log("invalid SELF_WINDOWS " + SELF_WINDOWS + " — using defaults");
+  SELF_WINDOWS = "07:00-10:00,13:00-15:00,19:00-21:00";
+}
 const loadSessions = () => { try { return JSON.parse(fs.readFileSync(SESSIONS_FILE, "utf8")); } catch { return {}; } };
 const saveSessions = (s) => fs.writeFileSync(SESSIONS_FILE, JSON.stringify(s, null, 2));
 const loadModels = () => { try { return JSON.parse(fs.readFileSync(MODELS_FILE, "utf8")); } catch { return {}; } };
@@ -41,9 +49,23 @@ const loadOffset = () => { try { return parseInt(fs.readFileSync(OFFSET_FILE, "u
 const saveOffset = (o) => fs.writeFileSync(OFFSET_FILE, String(o));
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
+let promptChain = Promise.resolve();
+function withPromptLock(fn) {
+  const next = promptChain.then(fn, fn);
+  promptChain = next.catch(() => {});
+  return next;
+}
+
 function saveSelfState() { selfTrigger.saveState(SELF_FILE, selfState); }
 function touchUser() {
   selfState.lastUserAt = Date.now();
+  saveSelfState();
+}
+function recordSelfSend() {
+  const today = selfTrigger.localClock(new Date(), SELF_TZ).dateKey;
+  if (selfState.sentDate !== today) { selfState.sentDate = today; selfState.sentCount = 0; }
+  selfState.sentCount += 1;
+  selfState.lastSentAt = Date.now();
   saveSelfState();
 }
 
@@ -92,7 +114,9 @@ async function getSession(userId) {
   return s.data.id;
 }
 
-async function askNibras(sessionId, text, chatId) {
+async function askNibras(sessionId, text, chatId, withMeta = false) {
+  const promptIds = [];
+  const done = (value) => withMeta ? { text: value, promptIds: promptIds.filter(Boolean) } : value;
   const getMsgs = async () => {
     try {
       const res = await oc("get", "/api/session/" + sessionId + "/message", undefined, 30000);
@@ -104,7 +128,9 @@ async function askNibras(sessionId, text, chatId) {
   for (let attempt = 1; attempt <= 3; attempt++) {
     const msgsBefore = await getMsgs();
     const before = msgsBefore.length;
-    await oc("post", "/api/session/" + sessionId + "/prompt", { text }, 60000);
+    const prompt = await oc("post", "/api/session/" + sessionId + "/prompt", { text }, 60000);
+    const promptId = prompt && prompt.data && prompt.data.id;
+    if (promptId) promptIds.push(promptId);
     const t0 = Date.now();
     let stable = 0, lastId = null, best = null, quota = false;
     for (;;) {
@@ -113,26 +139,27 @@ async function askNibras(sessionId, text, chatId) {
       await delay(5000);
       const msgs = await getMsgs();
       if (!msgs.length) continue;
-      const fresh = msgs.slice(before);
+      const at = promptId ? msgs.findIndex((m) => m.id === promptId) : -1;
+      const fresh = at >= 0 ? msgs.slice(at) : msgs.slice(before);
       const errs = fresh.filter((m) => m.type === "assistant" && m.finish === "error");
       if (errs.length) {
         const e = errs[errs.length - 1].error || {};
         log("model error: " + JSON.stringify(e).slice(0, 300));
         if (e.status === 429 && attempt < 2) { quota = true; break; }
-        return "multiple"; // إشارة للجسر ليرد برسالة تعثر عامة
+        return done("multiple"); // إشارة للجسر ليرد برسالة تعثر عامة
       }
       const stops = fresh.filter((m) => m.type === "assistant" && m.finish === "stop" && m.content && m.content.some((c) => c.type === "text" && c.text && c.text.trim()));
       if (stops.length) {
         best = stops[stops.length - 1].content.filter((c) => c.type === "text" && c.text).map((c) => c.text).join("\n").trim().slice(0, 20000);
         const newestId = msgs[msgs.length - 1].id;
-        if (newestId === lastId) { stable++; if (stable >= 2 && best) return best; }
+        if (newestId === lastId) { stable++; if (stable >= 2 && best) return done(best); }
         else { stable = 0; lastId = newestId; }
       }
     }
     if (quota) { log("quota 429 — retry " + attempt + "/2 after 20s"); await delay(20000); continue; }
-    return best || "multiple";
+    return done(best || "multiple");
   }
-  return "multiple";
+  return done("multiple");
 }
 
 function splitMessage(text, max = 3800) {
@@ -149,8 +176,28 @@ function splitMessage(text, max = 3800) {
 }
 
 async function sendLong(chatId, text) {
-  for (const part of splitMessage(text)) {
-    await tg("sendMessage", { chat_id: chatId, text: part });
+  let sent = 0;
+  try {
+    for (const part of splitMessage(text)) {
+      await tg("sendMessage", { chat_id: chatId, text: part });
+      sent += 1;
+    }
+  } catch (e) {
+    e.sent = sent;
+    throw e;
+  }
+  return sent;
+}
+
+async function revertSelfCheck(sessionId, promptId) {
+  if (!promptId) return;
+  try {
+    await oc("post", "/api/session/" + sessionId + "/revert/stage", { messageID: promptId, files: false }, 30000);
+    await oc("post", "/api/session/" + sessionId + "/revert/commit", undefined, 30000);
+    log("self-check cleanup ok");
+  } catch (e) {
+    try { await oc("delete", "/api/session/" + sessionId + "/revert", undefined, 30000); } catch {}
+    log("self-check cleanup failed: " + e.message);
   }
 }
 
@@ -210,22 +257,26 @@ async function handleModel(uid, chatId, arg) {
 
 async function handleUpdate(u) {
   const msg = u.message;
-  if (!msg || !msg.text) return;
+  if (!msg || !msg.from) return;
   const uid = String(msg.from.id);
-  log("msg from " + uid + ": " + (msg.text || "?").slice(0, 80));
+  const preview = msg.text ? msg.text.slice(0, 80) : (msg.photo ? "[photo]" : "[non-text]");
+  log("msg from " + uid + ": " + preview);
   if (!ALLOWED.includes(uid)) { log("ignored stranger " + uid); return; }
   touchUser();
+  if (!msg.text) return;
   const chatId = msg.chat.id;
   try {
     if (msg.text === "/models" || msg.text.startsWith("/models ")) { await handleModels(uid, chatId, msg.text.slice(7).trim()); return; }
     if (msg.text === "/model" || msg.text.startsWith("/model ")) { await handleModel(uid, chatId, msg.text.slice(6).trim()); return; }
     if (msg.text === "/new") {
-      const sessions = loadSessions(); delete sessions[uid]; saveSessions(sessions);
-      await tg("sendMessage", { chat_id: chatId, text: "بدأت جلسة جديدة — ذاكرتك الدائمة محفوظة." });
+      await withPromptLock(async () => {
+        const sessions = loadSessions(); delete sessions[uid]; saveSessions(sessions);
+        await tg("sendMessage", { chat_id: chatId, text: "بدأت جلسة جديدة — ذاكرتك الدائمة محفوظة." });
+      });
       return;
     }
     const sessionId = await getSession(uid);
-    let reply = await askNibras(sessionId, msg.text, chatId);
+    let reply = await withPromptLock(() => askNibras(sessionId, msg.text, chatId));
     if (reply === "multiple") reply = "النموذج متعثر الآن — جرّب بعد دقيقة، أو غيّر النموذج: /models ثم /model <اسم>.";
     await sendLong(chatId, reply);
   } catch (e) {
@@ -234,32 +285,73 @@ async function handleUpdate(u) {
   }
 }
 
+let lastIdleReason = "";
+let lastDryWindow = "";
 async function checkSelf() {
   if (!SELF_ENABLED || selfBusy || !SELF_CHAT_ID) return;
-  const decision = selfTrigger.shouldCheck({
-    now: new Date(), tz: SELF_TZ, windows: SELF_WINDOWS,
-    maxPerDay: SELF_MAX_PER_DAY, minGapMin: SELF_MIN_GAP_MIN, state: selfState,
-  });
-  if (!decision.run) return;
+  let decision;
+  try {
+    decision = selfTrigger.shouldCheck({
+      now: new Date(), tz: SELF_TZ, windows: SELF_WINDOWS,
+      maxPerDay: SELF_MAX_PER_DAY, minGapMin: SELF_MIN_GAP_MIN, state: selfState,
+    });
+  } catch (e) {
+    log("self-check schedule error: " + e.message);
+    return;
+  }
+  if (!decision.run) {
+    if (decision.reason !== lastIdleReason) {
+      log("self-check idle: " + decision.reason);
+      lastIdleReason = decision.reason;
+    }
+    return;
+  }
+  lastIdleReason = "";
   selfBusy = true;
   const key = decision.dateKey + ":" + decision.windowIndex;
-  selfState.lastWindow = key;
-  saveSelfState();
   try {
-    const sessionId = await getSession(SELF_CHAT_ID);
-    const prompt = selfTrigger.buildSelfCheckPrompt();
-    if (SELF_DRY) { log("self-check dry-run " + key); return; }
-    const reply = await askNibras(sessionId, prompt, null);
-    if (reply === "multiple") { log("self-check model error"); return; }
-    const parsed = selfTrigger.parseReply(reply);
-    if (parsed.skip) { log("self-check skip " + key); return; }
-    await sendLong(SELF_CHAT_ID, parsed.text);
-    const today = selfTrigger.localClock(new Date(), SELF_TZ).dateKey;
-    if (selfState.sentDate !== today) { selfState.sentDate = today; selfState.sentCount = 0; }
-    selfState.sentCount += 1;
-    selfState.lastSentAt = Date.now();
-    saveSelfState();
-    log("self-check sent " + key);
+    if (SELF_DRY) {
+      if (lastDryWindow === key) return;
+      lastDryWindow = key;
+    } else {
+      selfState.lastWindow = key;
+      saveSelfState();
+    }
+    await withPromptLock(async () => {
+      const sessionId = await getSession(SELF_CHAT_ID);
+      const prompt = selfTrigger.buildSelfCheckPrompt();
+      const result = await askNibras(sessionId, prompt, null, true);      const reply = result.text;
+      const promptId = result.promptIds[0];
+      if (reply === "multiple") {
+        log("self-check model error " + key);
+        await revertSelfCheck(sessionId, promptId);
+        return;
+      }
+      const parsed = selfTrigger.parseReply(reply);
+      if (SELF_DRY) {
+        log("self-check dry-run " + key + " text=" + parsed.text.slice(0, 300));
+        await revertSelfCheck(sessionId, promptId);
+        return;
+      }
+      if (parsed.skip) {
+        log("self-check skip " + key);
+        await revertSelfCheck(sessionId, promptId);
+        return;
+      }
+      if (Date.now() - selfState.lastUserAt < SELF_MIN_GAP_MIN * 60000) {
+        log("self-check skipped: user active " + key);
+        await revertSelfCheck(sessionId, promptId);
+        return;
+      }
+      try {
+        await sendLong(SELF_CHAT_ID, parsed.text);
+      } catch (e) {
+        if (e.sent > 0) recordSelfSend();
+        throw e;
+      }
+      recordSelfSend();
+      log("self-check sent " + key);
+    });
   } catch (e) {
     log("self-check error: " + e.message);
   } finally {
@@ -287,6 +379,11 @@ async function main() {
   await waitForServe();
   const me = await tg("getMe");
   log("connected as @" + me.username);
+  if (SELF_ENABLED && !selfState.lastUserAt) {
+    selfState.lastUserAt = Date.now();
+    saveSelfState();
+    log("self-check seeded quiet period after restart");
+  }
   let offset = loadOffset();
   let backlog = [];
   if (!offset) {
@@ -302,8 +399,8 @@ async function main() {
   }
   for (const u of backlog) { await handleUpdate(u); }
   if (SELF_ENABLED) {
-    setTimeout(() => { checkSelf().catch(() => {}); }, 15000);
-    setInterval(() => { checkSelf().catch(() => {}); }, 60000);
+    setTimeout(() => { checkSelf().catch((e) => log("self-check tick error: " + e.message)); }, 15000);
+    setInterval(() => { checkSelf().catch((e) => log("self-check tick error: " + e.message)); }, 60000);
   }
   for (;;) {
     try {

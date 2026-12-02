@@ -60,6 +60,27 @@ test("shouldCheck respects exact window boundaries", () => {
   assert.equal(st.shouldCheck({ now: end, tz: "Africa/Cairo", windows: "07:00-10:00", maxPerDay: 1, minGapMin: 180, state: baseState() }).run, false);
 });
 
+test("shouldCheck skips a recent self-send", () => {
+  const offset = st.windowOffset("2026-12-02", 0, 180);
+  const now = new Date(Date.UTC(2026, 11, 2, 5, offset));
+  const state = { ...baseState(), lastSentAt: now.getTime() - 60 * 60 * 1000 };
+  const r = st.shouldCheck({ now, tz: "Africa/Cairo", windows: "07:00-10:00", maxPerDay: 1, minGapMin: 180, state });
+  assert.equal(r.run, false);
+  assert.equal(r.reason, "recent-send");
+});
+
+test("shouldCheck resets the daily count on the next local day", () => {
+  const offset = st.windowOffset("2026-12-02", 0, 180);
+  const now = new Date(Date.UTC(2026, 11, 2, 5, offset));
+  const state = { ...baseState(), sentDate: "2026-12-01", sentCount: 1 };
+  assert.equal(st.shouldCheck({ now, tz: "Africa/Cairo", windows: "07:00-10:00", maxPerDay: 1, minGapMin: 180, state }).run, true);
+});
+
+test("isValidTimeZone accepts Cairo and rejects unknown zones", () => {
+  assert.equal(st.isValidTimeZone("Africa/Cairo"), true);
+  assert.equal(st.isValidTimeZone("Not/AZone"), false);
+});
+
 test("parseReply treats SKIP variants as skip", () => {
   assert.equal(st.parseReply("SKIP").skip, true);
   assert.equal(st.parseReply("  skip ").skip, true);
@@ -90,4 +111,13 @@ test("loadState returns defaults for missing or corrupt files", () => {
   const corrupt = st.loadState(bad);
   assert.equal(corrupt.sentCount, 0);
   assert.equal(corrupt.lastWindow, "");
+});
+
+test("saveState writes a state that loadState reads back", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "self-state-"));
+  const file = path.join(dir, "state.json");
+  const state = { lastUserAt: 123, lastSentAt: 456, sentDate: "2026-12-02", sentCount: 1, lastWindow: "2026-12-02:0" };
+  st.saveState(file, state);
+  assert.deepEqual(st.loadState(file), state);
+  assert.deepEqual(fs.readdirSync(dir), ["state.json"]);
 });

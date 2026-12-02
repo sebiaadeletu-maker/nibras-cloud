@@ -4,7 +4,7 @@ services:
     runtime: docker
     plan: free
     region: oregon
-    repo: https://github.com/ss938/nibras-cloud
+    repo: https://github.com/sebiaadeletu-maker/nibras-cloud
     branch: main
     dockerfilePath: ./Dockerfile
     healthCheckPath: /
@@ -18,6 +18,6 @@ services:
       - key: START_BRIDGE
         value: "1"
       - key: MEMORY_REPO
-        value: ss938/nibras-memory
+        value: sebiaadeletu-maker/nibras-memory
       - key: OPENCODE_SERVER_PASSWORD
         value: nibras-internal-pass
