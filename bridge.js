@@ -98,9 +98,9 @@ async function askNibras(sessionId, text, chatId) {
         if (e.status === 429 && attempt < 3) { quota = true; break; }
         return "multiple"; // إشارة للجسر ليرد برسالة تعثر عامة
       }
-      const stops = fresh.filter((m) => m.type === "assistant" && m.finish === "stop" && m.content && m.content.some((c) => c.text && c.text.trim()));
+      const stops = fresh.filter((m) => m.type === "assistant" && m.finish === "stop" && m.content && m.content.some((c) => c.type === "text" && c.text && c.text.trim()));
       if (stops.length) {
-        best = stops[stops.length - 1].content.filter((c) => c.text).map((c) => c.text).join("\n").trim().slice(0, 3900);
+        best = stops[stops.length - 1].content.filter((c) => c.type === "text" && c.text).map((c) => c.text).join("\n").trim().slice(0, 3900);
         const newestId = msgs[msgs.length - 1].id;
         if (newestId === lastId) { stable++; if (stable >= 2 && best) return best; }
         else { stable = 0; lastId = newestId; }
