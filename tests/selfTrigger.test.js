@@ -74,6 +74,12 @@ test("buildSelfCheckPrompt contains the marker and SKIP instruction", () => {
   assert.match(p, /SKIP/);
 });
 
+test("parseReply keeps a normal Arabic self-start", () => {
+  const r = st.parseReply("عندك مهمتان اليوم. نبدأ بالأولى؟");
+  assert.equal(r.skip, false);
+  assert.equal(r.text, "عندك مهمتان اليوم. نبدأ بالأولى؟");
+});
+
 test("loadState returns defaults for missing or corrupt files", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "self-state-"));
   const missing = st.loadState(path.join(dir, "missing.json"));

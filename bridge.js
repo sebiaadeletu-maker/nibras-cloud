@@ -20,6 +20,18 @@ const OFFSET_FILE = path.join(DIR, "bridge-offset.txt");
 const SESSIONS_FILE = path.join(DIR, "bridge-sessions.json");
 const MODELS_FILE = path.join(DIR, "bridge-models.json");
 
+const SELF_FILE = path.join(DIR, "bridge-self.json");
+const SELF_ENABLED = process.env.SELF_TRIGGER === "1";
+const SELF_TZ = process.env.SELF_TZ || "Africa/Cairo";
+const SELF_WINDOWS = process.env.SELF_WINDOWS || "07:00-10:00,13:00-15:00,19:00-21:00";
+const SELF_MAX_PER_DAY = Math.max(1, parseInt(process.env.SELF_MAX_PER_DAY || "1", 10) || 1);
+const SELF_MIN_GAP_MIN = Math.max(0, parseInt(process.env.SELF_MIN_GAP_MIN || "180", 10) || 180);
+const SELF_CHAT_ID = process.env.SELF_CHAT_ID || ALLOWED[0] || "";
+const SELF_DRY = process.env.SELF_DRY === "1";
+const selfTrigger = require("./selfTrigger");
+let selfState = selfTrigger.loadState(SELF_FILE);
+let selfBusy = false;
+
 const log = (m) => console.log(JSON.stringify({ t: new Date().toISOString(), m }));
 const loadSessions = () => { try { return JSON.parse(fs.readFileSync(SESSIONS_FILE, "utf8")); } catch { return {}; } };
 const saveSessions = (s) => fs.writeFileSync(SESSIONS_FILE, JSON.stringify(s, null, 2));
@@ -28,6 +40,12 @@ const saveModels = (m) => fs.writeFileSync(MODELS_FILE, JSON.stringify(m, null, 
 const loadOffset = () => { try { return parseInt(fs.readFileSync(OFFSET_FILE, "utf8").trim(), 10) || 0; } catch { return 0; } };
 const saveOffset = (o) => fs.writeFileSync(OFFSET_FILE, String(o));
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function saveSelfState() { selfTrigger.saveState(SELF_FILE, selfState); }
+function touchUser() {
+  selfState.lastUserAt = Date.now();
+  saveSelfState();
+}
 
 async function tg(method, params = {}) {
   const r = await fetch("https://api.telegram.org/bot" + BOT_TOKEN + "/" + method, {
@@ -196,6 +214,7 @@ async function handleUpdate(u) {
   const uid = String(msg.from.id);
   log("msg from " + uid + ": " + (msg.text || "?").slice(0, 80));
   if (!ALLOWED.includes(uid)) { log("ignored stranger " + uid); return; }
+  touchUser();
   const chatId = msg.chat.id;
   try {
     if (msg.text === "/models" || msg.text.startsWith("/models ")) { await handleModels(uid, chatId, msg.text.slice(7).trim()); return; }
@@ -212,6 +231,39 @@ async function handleUpdate(u) {
   } catch (e) {
     log("error: " + e.message);
     await tg("sendMessage", { chat_id: chatId, text: "حدث خطأ غير متوقع أثناء معالجة رسالتك." }).catch(() => {});
+  }
+}
+
+async function checkSelf() {
+  if (!SELF_ENABLED || selfBusy || !SELF_CHAT_ID) return;
+  const decision = selfTrigger.shouldCheck({
+    now: new Date(), tz: SELF_TZ, windows: SELF_WINDOWS,
+    maxPerDay: SELF_MAX_PER_DAY, minGapMin: SELF_MIN_GAP_MIN, state: selfState,
+  });
+  if (!decision.run) return;
+  selfBusy = true;
+  const key = decision.dateKey + ":" + decision.windowIndex;
+  selfState.lastWindow = key;
+  saveSelfState();
+  try {
+    const sessionId = await getSession(SELF_CHAT_ID);
+    const prompt = selfTrigger.buildSelfCheckPrompt();
+    if (SELF_DRY) { log("self-check dry-run " + key); return; }
+    const reply = await askNibras(sessionId, prompt, null);
+    if (reply === "multiple") { log("self-check model error"); return; }
+    const parsed = selfTrigger.parseReply(reply);
+    if (parsed.skip) { log("self-check skip " + key); return; }
+    await sendLong(SELF_CHAT_ID, parsed.text);
+    const today = selfTrigger.localClock(new Date(), SELF_TZ).dateKey;
+    if (selfState.sentDate !== today) { selfState.sentDate = today; selfState.sentCount = 0; }
+    selfState.sentCount += 1;
+    selfState.lastSentAt = Date.now();
+    saveSelfState();
+    log("self-check sent " + key);
+  } catch (e) {
+    log("self-check error: " + e.message);
+  } finally {
+    selfBusy = false;
   }
 }
 
@@ -249,6 +301,10 @@ async function main() {
     saveOffset(offset);
   }
   for (const u of backlog) { await handleUpdate(u); }
+  if (SELF_ENABLED) {
+    setTimeout(() => { checkSelf().catch(() => {}); }, 15000);
+    setInterval(() => { checkSelf().catch(() => {}); }, 60000);
+  }
   for (;;) {
     try {
       const updates = await tg("getUpdates", { offset, timeout: POLL });
