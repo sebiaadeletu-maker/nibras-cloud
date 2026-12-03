@@ -12,8 +12,13 @@ const PROJECT_DIR = process.env.PROJECT_DIR || "/app";
 const BOT_TOKEN = process.env.BOT_TOKEN || "";
 const ALLOWED = (process.env.ALLOWED_USERS || "").split(",").map((s) => s.trim()).filter(Boolean);
 const MODEL = {
-  providerID: process.env.MODEL_PROVIDER || "opencode",
-  id: process.env.MODEL_ID || "muse-spark-1.3-contributor-free",
+  providerID: process.env.MODEL_PROVIDER || "tokenharbor",
+  id: process.env.MODEL_ID || "deepseek-v4.1-flash:free",
+};
+// Used when the active model hits a quota/plan limit (HTTP 429/402).
+const FALLBACK_MODEL = {
+  providerID: process.env.FALLBACK_MODEL_PROVIDER || "tokenharbor",
+  id: process.env.FALLBACK_MODEL_ID || "deepseek-v4.1-flash:free",
 };
 const POLL = parseInt(process.env.POLL_SECONDS || "30", 10);
 const WAIT = parseInt(process.env.WAIT_TIMEOUT_MS || "300000", 10);
@@ -169,11 +174,21 @@ async function getSession(userId) {
   });
   sessions[userId] = s.data.id;
   saveSessions(sessions);
-  log("new session for " + userId + ": " + s.data.id);
+  log("new session for " + userId + ": " + s.data.id + " model " + model.providerID + "/" + model.id);
   return s.data.id;
 }
 
-async function askNibras(sessionId, text, chatId, withMeta = false) {
+async function setSessionModel(sessionId, model) {
+  try {
+    await oc("patch", "/api/session/" + sessionId, { model }, 30000);
+    return true;
+  } catch (e) {
+    log("set session model failed: " + e.message);
+    return false;
+  }
+}
+
+async function askNibras(sessionId, text, chatId, withMeta = false, uid = null) {
   writeToday();
   const promptIds = [];
   const done = (value) => withMeta ? { text: value, promptIds: promptIds.filter(Boolean) } : value;
@@ -185,6 +200,7 @@ async function askNibras(sessionId, text, chatId, withMeta = false) {
       return [];
     }
   };
+  let fellBack = false;
   for (let attempt = 1; attempt <= 3; attempt++) {
     const msgsBefore = await getMsgs();
     const before = msgsBefore.length;
@@ -192,7 +208,7 @@ async function askNibras(sessionId, text, chatId, withMeta = false) {
     const promptId = prompt && prompt.data && prompt.data.id;
     if (promptId) promptIds.push(promptId);
     const t0 = Date.now();
-    let stable = 0, lastId = null, best = null, quota = false;
+    let stable = 0, lastId = null, best = null, switchedNow = false;
     for (;;) {
       if (Date.now() - t0 > WAIT) break;
       if (chatId) tg("sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
@@ -205,8 +221,24 @@ async function askNibras(sessionId, text, chatId, withMeta = false) {
       if (errs.length) {
         const e = errs[errs.length - 1].error || {};
         log("model error: " + JSON.stringify(e).slice(0, 300));
-        if (e.status === 429 && attempt < 2) { quota = true; break; }
-        return done("multiple"); // إشارة للجسر ليرد برسالة تعثر عامة
+        const quota = modelUtil.isQuotaError(e);
+        if (quota && !fellBack) {
+          fellBack = true;
+          const switched = await setSessionModel(sessionId, FALLBACK_MODEL);
+          if (switched) {
+            if (uid) {
+              try {
+                const chosen = loadModels();
+                chosen[uid] = { providerID: FALLBACK_MODEL.providerID, id: FALLBACK_MODEL.id, name: "auto-fallback" };
+                saveModels(chosen);
+              } catch {}
+            }
+            log("quota — switched " + (uid || sessionId) + " to " + FALLBACK_MODEL.providerID + "/" + FALLBACK_MODEL.id);
+            switchedNow = true;
+            break; // إعادة الإرسال بالنموذج البديل
+          }
+        }
+        return done("quota"); // إشارة للجسر ليرد برسالة حصة منتهية
       }
       const stops = fresh.filter((m) => m.type === "assistant" && m.finish === "stop" && m.content && m.content.some((c) => c.type === "text" && c.text && c.text.trim()));
       if (stops.length) {
@@ -216,7 +248,7 @@ async function askNibras(sessionId, text, chatId, withMeta = false) {
         else { stable = 0; lastId = newestId; }
       }
     }
-    if (quota) { log("quota 429 — retry " + attempt + "/2 after 20s"); await delay(20000); continue; }
+    if (switchedNow) { await delay(2000); continue; }
     return done(best || "multiple");
   }
   return done("multiple");
@@ -419,8 +451,9 @@ async function handleUpdate(u) {
       return;
     }
     const sessionId = await getSession(uid);
-    let reply = await withPromptLock(() => askNibras(sessionId, msg.text, chatId));
+    let reply = await withPromptLock(() => askNibras(sessionId, msg.text, chatId, false, uid));
     if (reply === "multiple") reply = "النموذج متعثر الآن — جرّب بعد دقيقة، أو غيّر النموذج: /models ثم /model <اسم>.";
+    if (reply === "quota") reply = "حصة النموذج المجاني انتهت وتعذّر التبديل التلقائي. اختر نموذجاً مجانياً من: /models";
     await sendLong(chatId, reply);
   } catch (e) {
     log("error: " + e.message);
@@ -464,10 +497,10 @@ async function checkSelf() {
       const sessionId = await getSession(SELF_CHAT_ID);
       const tasks = await taskSummary();
       const prompt = selfTrigger.buildSelfCheckPrompt() + (tasks ? "\n\nمهام اليوم المفتوحة:\n" + tasks : "");
-      const result = await askNibras(sessionId, prompt, null, true);
+      const result = await askNibras(sessionId, prompt, null, true, SELF_CHAT_ID);
       const reply = result.text;
       const promptId = result.promptIds[0];
-      if (reply === "multiple") {
+      if (reply === "multiple" || reply === "quota") {
         log("self-check model error " + key);
         await revertSelfCheck(sessionId, promptId);
         return;
@@ -516,9 +549,9 @@ async function composeReminder(reminder) {
       tz: SELF_TZ,
     });
     const sessionId = await getSession(SELF_CHAT_ID);
-    const result = await withPromptLock(() => askNibras(sessionId, prompt, null, true));
+    const result = await withPromptLock(() => askNibras(sessionId, prompt, null, true, SELF_CHAT_ID));
     const text = result && typeof result.text === "string" ? result.text.trim() : "";
-    if (text && text !== "multiple" && !/^SKIP\b/i.test(text)) return text;
+    if (text && text !== "multiple" && text !== "quota" && !/^SKIP\b/i.test(text)) return text;
     log("reminder compose fallback " + reminder.id + ": " + (text || "empty"));
   } catch (e) {
     log("reminder compose error " + reminder.id + ": " + e.message);

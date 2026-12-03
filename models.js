@@ -17,4 +17,12 @@ function toChoice(m, fallback) {
   return { providerID, id, name: m.name || id };
 }
 
-module.exports = { modelId, toModel, toChoice };
+// True when a model error means quota/plan exhaustion (HTTP 429/402 or matching text).
+function isQuotaError(e) {
+  if (!e || typeof e !== "object") return false;
+  if (e.status === 429 || e.status === 402) return true;
+  const text = String(e.type || "") + " " + String(e.message || "");
+  return /quota|rate.?limit|no active plan|balance/i.test(text);
+}
+
+module.exports = { modelId, toModel, toChoice, isQuotaError };
