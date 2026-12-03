@@ -93,6 +93,7 @@ test("buildSelfCheckPrompt contains the marker and SKIP instruction", () => {
   const p = st.buildSelfCheckPrompt();
   assert.match(p, /\[\[NIBRAS_SELF_CHECK\]\]/);
   assert.match(p, /SKIP/);
+  assert.match(p, /لا تستدع أي أدوات/);
 });
 
 test("parseReply keeps a normal Arabic self-start", () => {
