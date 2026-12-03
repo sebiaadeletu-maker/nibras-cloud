@@ -58,7 +58,7 @@ echo "[boot] wait done."
 
 ./sync.sh &
 echo "[boot] sync started."
-if [ -d "$VAULT_DIR/.git" ]; then
+if [ -n "${VAULT_TOKEN:-}" ] && [ -n "$VAULT_REPO" ]; then
   sh ./vault-sync.sh &
   echo "[boot] vault sync started."
 fi

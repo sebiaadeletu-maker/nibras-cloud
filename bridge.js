@@ -34,6 +34,7 @@ const SELF_CHAT_ID = process.env.SELF_CHAT_ID || ALLOWED[0] || "";
 const SELF_DRY = process.env.SELF_DRY === "1";
 const selfTrigger = require("./selfTrigger");
 const reminders = require("./reminders");
+const modelUtil = require("./models");
 const REMINDERS_FILE = process.env.NIBRAS_REMINDERS_FILE || path.join(DIR, "nibras-reminders.json");
 const REMINDER_MAX_LATE_MIN = Math.max(0, parseInt(process.env.REMINDER_MAX_LATE_MINUTES || "30", 10) || 30);
 const VAULT_DIR = process.env.VAULT_DIR || path.join(DIR, "vault");
@@ -117,10 +118,24 @@ async function tg(method, params = {}) {
   const r = await fetch("https://api.telegram.org/bot" + BOT_TOKEN + "/" + method, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
+    signal: AbortSignal.timeout(POLL * 1000 + 20000),
   });
   const j = await r.json();
   if (!j.ok) throw new Error("Telegram " + method + ": " + j.description);
   return j.result;
+}
+
+async function tgRetry(method, params = {}, attempts = 6) {
+  let lastErr;
+  for (let i = 1; i <= attempts; i++) {
+    try { return await tg(method, params); }
+    catch (e) {
+      lastErr = e;
+      log("tg " + method + " attempt " + i + "/" + attempts + " failed: " + e.message);
+      if (i < attempts) await delay(Math.min(15000, 1000 * i));
+    }
+  }
+  throw lastErr;
 }
 
 async function oc(method, apiPath, data, timeoutMs) {
@@ -148,7 +163,7 @@ async function getSession(userId) {
   const sessions = loadSessions();
   if (sessions[userId]) return sessions[userId];
   const chosen = loadModels()[userId];
-  const model = chosen ? { providerID: chosen.providerID, id: chosen.id } : MODEL;
+  const model = chosen ? modelUtil.toModel(chosen, MODEL) : MODEL;
   const s = await oc("post", "/api/session", {
     agent: "nibras", location: { directory: PROJECT_DIR }, model, title: "tg-" + userId,
   });
@@ -260,8 +275,8 @@ function matchModels(models, query) {
 }
 
 function currentModel(uid) {
-  const chosen = loadModels()[uid];
-  return chosen ? chosen.providerID + "/" + chosen.id : MODEL.providerID + "/" + MODEL.id;
+  const m = modelUtil.toModel(loadModels()[uid], MODEL);
+  return m.providerID + "/" + m.id;
 }
 
 const modelChoices = new Map();
@@ -277,7 +292,7 @@ function modelLabel(m, max = 55) {
 
 function modelToken(m) {
   const token = crypto.randomBytes(9).toString("hex");
-  modelChoices.set(token, { providerID: m.providerID, id: m.modelID, name: m.name || m.modelID });
+  modelChoices.set(token, modelUtil.toChoice(m, MODEL));
   if (modelChoices.size > 500) {
     const oldest = modelChoices.keys().next().value;
     if (oldest) modelChoices.delete(oldest);
@@ -309,8 +324,10 @@ async function sendModelMenu(chatId, models, query, uid) {
 }
 
 function applyModel(uid, m) {
+  const choice = modelUtil.toChoice(m, MODEL);
+  if (!choice || !choice.id) return;
   const chosen = loadModels();
-  chosen[uid] = { providerID: m.providerID, id: m.modelID, name: m.name || m.modelID };
+  chosen[uid] = choice;
   saveModels(chosen);
   const sessions = loadSessions();
   delete sessions[uid];
@@ -341,8 +358,10 @@ async function handleModel(uid, chatId, arg) {
     return;
   }
   const m = matches[0];
-  applyModel(uid, m);
-  await tg("sendMessage", { chat_id: chatId, text: "تم التبديل إلى: " + m.providerID + "/" + m.modelID + "\nأرسل رسالتك الآن." });
+  const choice = modelUtil.toChoice(m, MODEL);
+  if (!choice) { await tg("sendMessage", { chat_id: chatId, text: "النموذج غير صالح. اعرض القائمة: /models" }); return; }
+  applyModel(uid, choice);
+  await tg("sendMessage", { chat_id: chatId, text: "تم التبديل إلى: " + choice.providerID + "/" + choice.id + "\nأرسل رسالتك الآن." });
 }
 
 async function handleModelCallback(cq) {
@@ -557,7 +576,7 @@ async function waitForServe() {
 async function main() {
   if (!BOT_TOKEN) { console.error("BOT_TOKEN missing"); process.exit(1); }
   await waitForServe();
-  const me = await tg("getMe");
+  const me = await tgRetry("getMe");
   log("connected as @" + me.username);
   writeToday();
   if (SELF_ENABLED && !selfState.lastUserAt) {
@@ -568,7 +587,7 @@ async function main() {
   let offset = loadOffset();
   let backlog = [];
   if (!offset) {
-    const old = await tg("getUpdates", { timeout: 0 });
+    const old = await tgRetry("getUpdates", { timeout: 0 });
     if (old.length) {
       offset = old[old.length - 1].update_id + 1;
       // بعد النوم/إعادة النشر: عالج حديث آخر 30 دقيقة بدل رميه، وتجاهل الأقدم
