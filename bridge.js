@@ -2,6 +2,10 @@
 // لا أسرار في هذا الملف إطلاقاً.
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
+const { execFile } = require("child_process");
+const { promisify } = require("util");
+const execFileP = promisify(execFile);
 
 const DIR = __dirname;
 const PROJECT_DIR = process.env.PROJECT_DIR || "/app";
@@ -29,8 +33,13 @@ const SELF_MIN_GAP_MIN = Math.max(0, parseInt(process.env.SELF_MIN_GAP_MIN || "1
 const SELF_CHAT_ID = process.env.SELF_CHAT_ID || ALLOWED[0] || "";
 const SELF_DRY = process.env.SELF_DRY === "1";
 const selfTrigger = require("./selfTrigger");
+const reminders = require("./reminders");
+const REMINDERS_FILE = process.env.NIBRAS_REMINDERS_FILE || path.join(DIR, "nibras-reminders.json");
+const REMINDER_MAX_LATE_MIN = Math.max(0, parseInt(process.env.REMINDER_MAX_LATE_MINUTES || "30", 10) || 30);
+const VAULT_DIR = process.env.VAULT_DIR || path.join(DIR, "vault");
 let selfState = selfTrigger.loadState(SELF_FILE);
 let selfBusy = false;
+let reminderBusy = false;
 
 const log = (m) => console.log(JSON.stringify({ t: new Date().toISOString(), m }));
 if (!selfTrigger.isValidTimeZone(SELF_TZ)) {
@@ -41,6 +50,41 @@ if (!selfTrigger.parseWindows(SELF_WINDOWS).length) {
   log("invalid SELF_WINDOWS " + SELF_WINDOWS + " — using defaults");
   SELF_WINDOWS = "07:00-10:00,13:00-15:00,19:00-21:00";
 }
+function writeToday() {
+  try {
+    const now = new Date();
+    const clock = reminders.localClock(now, SELF_TZ);
+    const daily = path.join(VAULT_DIR, "التفريغ", clock.dateKey + ".md");
+    fs.writeFileSync(path.join(DIR, "TODAY.md"), [
+      "# TODAY",
+      "",
+      "- التاريخ: " + clock.dateKey,
+      "- الوقت: " + clock.time + " (" + clock.offset + ")",
+      "- المنطقة الزمنية: " + SELF_TZ,
+      "- مجلد Obsidian: " + VAULT_DIR,
+      "- ملاحظة اليوم: " + daily,
+      "",
+    ].join("\n"), "utf8");
+  } catch (e) {
+    log("TODAY.md write failed: " + e.message);
+  }
+}
+
+async function taskSummary() {
+  try {
+    const { stdout } = await execFileP(process.execPath, [path.join(DIR, "tools", "todoist.js"), "list"], {
+      timeout: 15000,
+      maxBuffer: 1024 * 1024,
+      env: process.env,
+    });
+    const text = String(stdout || "").trim();
+    if (!text || /^No open tasks/i.test(text)) return "";
+    return text.split("\n").slice(0, 12).join("\n").slice(0, 2000);
+  } catch {
+    return "";
+  }
+}
+
 const loadSessions = () => { try { return JSON.parse(fs.readFileSync(SESSIONS_FILE, "utf8")); } catch { return {}; } };
 const saveSessions = (s) => fs.writeFileSync(SESSIONS_FILE, JSON.stringify(s, null, 2));
 const loadModels = () => { try { return JSON.parse(fs.readFileSync(MODELS_FILE, "utf8")); } catch { return {}; } };
@@ -115,6 +159,7 @@ async function getSession(userId) {
 }
 
 async function askNibras(sessionId, text, chatId, withMeta = false) {
+  writeToday();
   const promptIds = [];
   const done = (value) => withMeta ? { text: value, promptIds: promptIds.filter(Boolean) } : value;
   const getMsgs = async () => {
@@ -219,19 +264,68 @@ function currentModel(uid) {
   return chosen ? chosen.providerID + "/" + chosen.id : MODEL.providerID + "/" + MODEL.id;
 }
 
+const modelChoices = new Map();
+
+function modelRef(m) {
+  return m.providerID + "/" + m.modelID;
+}
+
+function modelLabel(m, max = 55) {
+  const label = modelRef(m) + (m.name ? " — " + m.name : "");
+  return label.length > max ? label.slice(0, max - 1) + "…" : label;
+}
+
+function modelToken(m) {
+  const token = crypto.randomBytes(9).toString("hex");
+  modelChoices.set(token, { providerID: m.providerID, id: m.modelID, name: m.name || m.modelID });
+  if (modelChoices.size > 500) {
+    const oldest = modelChoices.keys().next().value;
+    if (oldest) modelChoices.delete(oldest);
+  }
+  return token;
+}
+
+function modelKeyboard(models, current) {
+  return {
+    inline_keyboard: models.slice(0, 30).map((m) => [{
+      text: (modelRef(m) === current ? "✅ " : "") + modelLabel(m),
+      callback_data: "m:" + modelToken(m),
+    }]),
+  };
+}
+
+async function sendModelMenu(chatId, models, query, uid) {
+  const list = models.slice(0, 30);
+  if (!list.length) {
+    await tg("sendMessage", { chat_id: chatId, text: "لا توجد نماذج مطابقة" + (query ? ": " + query : ".") });
+    return;
+  }
+  const cur = currentModel(uid);
+  await tg("sendMessage", {
+    chat_id: chatId,
+    text: "اختر النموذج من الأزرار. الحالي: " + cur + (query ? "\nفلترة: " + query : ""),
+    reply_markup: modelKeyboard(list, cur),
+  });
+}
+
+function applyModel(uid, m) {
+  const chosen = loadModels();
+  chosen[uid] = { providerID: m.providerID, id: m.modelID, name: m.name || m.modelID };
+  saveModels(chosen);
+  const sessions = loadSessions();
+  delete sessions[uid];
+  saveSessions(sessions);
+}
+
 async function handleModels(uid, chatId, query) {
   const models = await fetchModels();
-  const list = matchModels(models, query).slice(0, 30);
-  if (!list.length) { await tg("sendMessage", { chat_id: chatId, text: "لا يوجد نموذج يطابق: " + (query || "?") }); return; }
-  const cur = currentModel(uid);
-  const body = list.map((m) => (m.providerID + "/" + m.modelID === cur ? "[✓] " : "- ") + m.providerID + "/" + m.modelID + " — " + (m.name || "")).join("\n");
-  await sendLong(chatId, "النماذج المتاحة:\n" + body + "\n\nللتبديل: /model <اسم النموذج>");
+  await sendModelMenu(chatId, matchModels(models, query), query, uid);
 }
 
 async function handleModel(uid, chatId, arg) {
   const models = await fetchModels();
   if (!arg) {
-    await tg("sendMessage", { chat_id: chatId, text: "النموذج الحالي: " + currentModel(uid) + "\n/models — القائمة\n/model <اسم> — تبديل\n/model reset — الافتراضي" });
+    await sendModelMenu(chatId, models, "", uid);
     return;
   }
   if (arg === "reset" || arg === "default") {
@@ -243,19 +337,49 @@ async function handleModel(uid, chatId, arg) {
   const matches = matchModels(models, arg);
   if (!matches.length) { await tg("sendMessage", { chat_id: chatId, text: "لا يوجد نموذج يطابق: " + arg + "\nاعرض القائمة: /models" }); return; }
   if (matches.length > 1) {
-    const body = matches.slice(0, 15).map((m) => "- " + m.providerID + "/" + m.modelID + " — " + (m.name || "")).join("\n");
-    await tg("sendMessage", { chat_id: chatId, text: "عدة نماذج تطابق: " + arg + "\n" + body + "\nأرسل الاسم الكامل: /model <provider/model>" });
+    await sendModelMenu(chatId, matches, arg, uid);
     return;
   }
   const m = matches[0];
-  const chosen = loadModels();
-  chosen[uid] = { providerID: m.providerID, id: m.modelID, name: m.name || m.modelID };
-  saveModels(chosen);
-  const sessions = loadSessions(); delete sessions[uid]; saveSessions(sessions);
+  applyModel(uid, m);
   await tg("sendMessage", { chat_id: chatId, text: "تم التبديل إلى: " + m.providerID + "/" + m.modelID + "\nأرسل رسالتك الآن." });
 }
 
+async function handleModelCallback(cq) {
+  const uid = String((cq.from && cq.from.id) || "");
+  if (!ALLOWED.includes(uid)) {
+    await tg("answerCallbackQuery", { callback_query_id: cq.id }).catch(() => {});
+    return;
+  }
+  const data = typeof cq.data === "string" ? cq.data : "";
+  if (!data.startsWith("m:")) {
+    await tg("answerCallbackQuery", { callback_query_id: cq.id }).catch(() => {});
+    return;
+  }
+  const choice = modelChoices.get(data.slice(2));
+  if (!choice) {
+    await tg("answerCallbackQuery", { callback_query_id: cq.id, text: "القائمة قديمة. أرسل /models" }).catch(() => {});
+    return;
+  }
+  touchUser();
+  applyModel(uid, choice);
+  await tg("answerCallbackQuery", { callback_query_id: cq.id, text: "تم اختيار " + choice.providerID + "/" + choice.id }).catch(() => {});
+  if (cq.message && cq.message.message_id !== undefined) {
+    const chatId = cq.message.chat ? cq.message.chat.id : uid;
+    await tg("editMessageText", {
+      chat_id: chatId,
+      message_id: cq.message.message_id,
+      text: "✅ تم اختيار: " + choice.providerID + "/" + choice.id + "\nابدأ رسالة جديدة.",
+      reply_markup: { inline_keyboard: [] },
+    }).catch(() => {});
+  }
+}
+
 async function handleUpdate(u) {
+  if (u.callback_query) {
+    await handleModelCallback(u.callback_query);
+    return;
+  }
   const msg = u.message;
   if (!msg || !msg.from) return;
   const uid = String(msg.from.id);
@@ -319,8 +443,10 @@ async function checkSelf() {
     }
     await withPromptLock(async () => {
       const sessionId = await getSession(SELF_CHAT_ID);
-      const prompt = selfTrigger.buildSelfCheckPrompt();
-      const result = await askNibras(sessionId, prompt, null, true);      const reply = result.text;
+      const tasks = await taskSummary();
+      const prompt = selfTrigger.buildSelfCheckPrompt() + (tasks ? "\n\nمهام اليوم المفتوحة:\n" + tasks : "");
+      const result = await askNibras(sessionId, prompt, null, true);
+      const reply = result.text;
       const promptId = result.promptIds[0];
       if (reply === "multiple") {
         log("self-check model error " + key);
@@ -359,6 +485,60 @@ async function checkSelf() {
   }
 }
 
+async function composeReminder(reminder) {
+  if (reminder.kind === "plain") return reminder.text;
+  try {
+    const tasks = await taskSummary();
+    const prompt = reminders.buildReminderPrompt({
+      text: reminder.text,
+      kind: reminder.kind,
+      tasks,
+      now: new Date(),
+      tz: SELF_TZ,
+    });
+    const sessionId = await getSession(SELF_CHAT_ID);
+    const result = await withPromptLock(() => askNibras(sessionId, prompt, null, true));
+    const text = result && typeof result.text === "string" ? result.text.trim() : "";
+    if (text && text !== "multiple" && !/^SKIP\b/i.test(text)) return text;
+    log("reminder compose fallback " + reminder.id + ": " + (text || "empty"));
+  } catch (e) {
+    log("reminder compose error " + reminder.id + ": " + e.message);
+  }
+  return reminder.text;
+}
+
+async function checkReminders() {
+  if (reminderBusy || !SELF_CHAT_ID) return;
+  reminderBusy = true;
+  try {
+    const state = reminders.loadState(REMINDERS_FILE);
+    const { due, late } = reminders.collectDue(state, Date.now(), REMINDER_MAX_LATE_MIN);
+    if (!due.length && !late.length) return;
+    for (const item of late) {
+      reminders.markFired(state, item.reminder.id);
+      log("reminder skipped late " + item.reminder.id + " (" + Math.round(item.lateMin) + " min)");
+    }
+    for (const reminder of due) {
+      reminders.markFired(state, reminder.id);
+    }
+    reminders.prune(state);
+    reminders.saveState(REMINDERS_FILE, state);
+    for (const reminder of due) {
+      const body = await composeReminder(reminder);
+      try {
+        await sendLong(SELF_CHAT_ID, body);
+        log("reminder sent " + reminder.id + " kind=" + reminder.kind);
+      } catch (e) {
+        log("reminder send failed " + reminder.id + ": " + e.message);
+      }
+    }
+  } catch (e) {
+    log("reminder loop error: " + e.message);
+  } finally {
+    reminderBusy = false;
+  }
+}
+
 async function waitForServe() {
   const url = SERVER_URL + "/api/session";
   for (let i = 0; i < 24; i++) {
@@ -379,6 +559,7 @@ async function main() {
   await waitForServe();
   const me = await tg("getMe");
   log("connected as @" + me.username);
+  writeToday();
   if (SELF_ENABLED && !selfState.lastUserAt) {
     selfState.lastUserAt = Date.now();
     saveSelfState();
@@ -402,6 +583,8 @@ async function main() {
     setTimeout(() => { checkSelf().catch((e) => log("self-check tick error: " + e.message)); }, 15000);
     setInterval(() => { checkSelf().catch((e) => log("self-check tick error: " + e.message)); }, 60000);
   }
+  setTimeout(() => { checkReminders().catch((e) => log("reminder tick error: " + e.message)); }, 5000);
+  setInterval(() => { checkReminders().catch((e) => log("reminder tick error: " + e.message)); }, 30000);
   for (;;) {
     try {
       const updates = await tg("getUpdates", { offset, timeout: POLL });

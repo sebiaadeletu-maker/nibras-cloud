@@ -21,3 +21,13 @@ services:
         value: sebiaadeletu-maker/nibras-memory
       - key: OPENCODE_SERVER_PASSWORD
         value: nibras-internal-pass
+      - key: VAULT_TOKEN
+        sync: false
+      - key: VAULT_REPO
+        value: salah1593/obsidian-vault
+      - key: VAULT_USER
+        value: salah1593
+      - key: VAULT_DIR
+        value: /app/vault
+      - key: VAULT_SYNC_INTERVAL
+        value: "300"

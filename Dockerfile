@@ -16,7 +16,7 @@ USER node
 
 WORKDIR /app
 COPY --chown=node:node . /app
-RUN chmod +x /app/start.sh /app/sync.sh
+RUN chmod +x /app/start.sh /app/sync.sh /app/vault-sync.sh
 
 ENV PORT=10000 CLI_PATH=opencode PROJECT_DIR=/app OPENCODE_SERVER_PASSWORD=nibras-internal-pass
 EXPOSE 10000

@@ -3,4 +3,9 @@ node_modules/
 bridge-sessions.json
 bridge-offset.txt
 bridge-self.json
+bridge-models.json
+nibras-reminders.json
+TODAY.md
+vault/
+vault-conflicts/
 .env
